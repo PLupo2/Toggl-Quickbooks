@@ -73,6 +73,17 @@ CREATE TABLE IF NOT EXISTS connection_status_cache (
     toggl_connected INTEGER, toggl_workspace_id TEXT,
     computed_at TEXT
 );
+
+-- Needs Attention dismissals: a parallel registry, never a sync_log edit.
+-- A dismissed toggl_entry_id drops off the Needs Attention card/dashboard
+-- count and is skipped by future sync runs + preflight counts until its row
+-- is deleted (undismiss) -- reversible, and never touches Toggl or QBO.
+CREATE TABLE IF NOT EXISTS needs_attention_dismissal (
+    toggl_entry_id TEXT PRIMARY KEY,
+    reason TEXT,
+    dismissed_by TEXT,
+    dismissed_at TEXT
+);
 """
 
 # Mirrors CONFIG.DEFAULTS + the Config sheet's default rows (Menu.gs

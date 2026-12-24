@@ -1425,6 +1425,25 @@ td.editable:hover {
   font-weight: 600;
 }
 
+/* Dismissed Needs Attention entries -- collapsed by default, hidden when
+   empty, always reachable so a dismissal never reads as permanent. */
+.na-dismissed-card {
+  border-left: 3px solid var(--border, #ccc);
+}
+.na-dismissed-card summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 14px;
+}
+.na-dismissed-hint {
+  font-weight: 400;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.na-dismissed-card .table-wrap {
+  margin-top: 12px;
+}
+
 /* Inline fix guidance shown on a Failed/Held Sync Log row. */
 .log-fix {
   font-weight: 600;

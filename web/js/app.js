@@ -333,12 +333,14 @@ const Pages = {
       </div>
       <div id="sync-job-banner-slot"></div>
       <div id="needs-attention-slot"></div>
+      <div id="dismissed-entries-slot"></div>
       <div class="card" id="sync-step1">${Pages._sectionLoading()}</div>
       <div class="card" id="sync-step2">${Pages._sectionLoading()}</div>`;
 
     Pages._loadSyncStep1(_rt);
     Pages._loadSyncStep2(_rt);
     Pages._loadNeedsAttention(_rt);
+    Pages._loadDismissedEntries(_rt);
   },
 
   // Needs attention: entries that didn't sync and still need a human fix,
@@ -374,22 +376,28 @@ const Pages = {
     });
 
     const groupsHtml = groups.map(g => {
+      const ids = g.rows.map(r => r.entry_id);
       const rows = g.rows.map(r => `
         <tr>
           <td>${esc(r.project) || '<em>—</em>'}</td>
           <td>${esc(r.person)}</td>
           <td>${esc(formatLogDate(r.date))}</td>
           <td>${esc(String(r.hours))}h</td>
+          <td><button class="btn btn-sm" onclick="Pages.dismissEntry('${esc(r.entry_id)}')">Dismiss</button></td>
         </tr>`).join('');
       return `
         <div class="na-group">
           <div class="na-instruction">
             <span>${esc(g.instruction)}</span>
             <a class="na-link" href="${esc(g.link)}" target="_blank" rel="noopener">${esc(g.link_label)} →</a>
+            <button class="btn btn-sm" data-ids='${JSON.stringify(ids)}'
+                    onclick="Pages.dismissGroup(JSON.parse(this.dataset.ids))">
+              Dismiss all (${ids.length})
+            </button>
           </div>
           <div class="table-wrap">
             <table class="na-table">
-              <thead><tr><th>Project</th><th>Person</th><th>Date</th><th>Hours</th></tr></thead>
+              <thead><tr><th>Project</th><th>Person</th><th>Date</th><th>Hours</th><th></th></tr></thead>
               <tbody>${rows}</tbody>
             </table>
           </div>
@@ -400,9 +408,86 @@ const Pages = {
     return `
       <div class="card na-card">
         <div class="card-title">⚠ ${data.count} ${label} attention</div>
-        <p class="na-subtitle">These approved entries didn't sync. Fix each group below, then sync again — they'll clear automatically once resolved.</p>
+        <p class="na-subtitle">These approved entries didn't sync. Fix each group below, then sync again — they'll clear
+          automatically once resolved. Can't fix one right now? Dismiss it (or the whole group) — it's reversible from
+          the Dismissed panel below, and a dismissed entry is skipped by every sync and preflight until restored.</p>
         ${groupsHtml}
       </div>`;
+  },
+
+  // Dismissed Needs Attention entries: a separate, collapsed-by-default panel
+  // (hidden entirely when empty) so a dismissal is never permanent-looking —
+  // every dismissed entry has a visible "Restore" path right here.
+  async _loadDismissedEntries(_rt) {
+    const slot = document.getElementById('dismissed-entries-slot');
+    if (!slot) return;
+    try {
+      const data = await API.get('getDismissedEntries');
+      if (Pages._stale(_rt) || !slot) return;
+      slot.innerHTML = Pages._renderDismissedEntries(data);
+    } catch (err) {
+      if (!Pages._stale(_rt) && slot) slot.innerHTML = '';
+    }
+  },
+
+  _renderDismissedEntries(data) {
+    if (!data || !data.count) return '';  // hidden when nothing is dismissed
+
+    const rows = data.entries.map(e => `
+      <tr>
+        <td>${esc(e.project) || '<em>—</em>'}</td>
+        <td>${esc(e.person)}</td>
+        <td>${esc(formatLogDate(e.date))}</td>
+        <td>${esc(String(e.hours))}h</td>
+        <td>${esc(e.dismissed_by)}</td>
+        <td>${esc(formatDateTimeET(e.dismissed_at))}</td>
+        <td><button class="btn btn-sm" onclick="Pages.undismissEntry('${esc(e.entry_id)}')">Restore</button></td>
+      </tr>`).join('');
+
+    const label = data.count === 1 ? 'entry' : 'entries';
+    return `
+      <details class="card na-dismissed-card">
+        <summary>${data.count} dismissed ${label} <span class="na-dismissed-hint">— hidden from the list above, excluded from syncs</span></summary>
+        <div class="table-wrap">
+          <table class="na-table">
+            <thead><tr><th>Project</th><th>Person</th><th>Date</th><th>Hours</th><th>Dismissed by</th><th>Dismissed at</th><th></th></tr></thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>
+      </details>`;
+  },
+
+  async dismissEntry(entryId) {
+    try {
+      await API.post('dismissNeedsAttention', { entryIds: [entryId] });
+      Toast.success("Entry dismissed — it won't sync or show here until restored.");
+      Pages._loadNeedsAttention(App.renderToken);
+      Pages._loadDismissedEntries(App.renderToken);
+    } catch (err) {
+      Toast.error(err.message || 'Could not dismiss entry');
+    }
+  },
+
+  async dismissGroup(entryIds) {
+    try {
+      await API.post('dismissNeedsAttention', { entryIds });
+      Toast.success(`${entryIds.length} ${entryIds.length === 1 ? 'entry' : 'entries'} dismissed.`);
+      Pages._loadNeedsAttention(App.renderToken);
+      Pages._loadDismissedEntries(App.renderToken);
+    } catch (err) {
+      Toast.error(err.message || 'Could not dismiss group');
+    }
+  },
+
+  async undismissEntry(entryId) {
+    try {
+      await API.post('undismissNeedsAttention', { entryIds: [entryId] });
+      Toast.success('Entry restored.');
+      Pages._loadNeedsAttention(App.renderToken);
+      Pages._loadDismissedEntries(App.renderToken);
+    } catch (err) {
+      Toast.error(err.message || 'Could not restore entry');
+    }
   },
 
   async _loadSyncStep1(_rt) {

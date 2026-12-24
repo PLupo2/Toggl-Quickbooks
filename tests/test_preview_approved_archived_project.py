@@ -15,6 +15,7 @@ def _patch_common(monkeypatch, entries, projects):
     monkeypatch.setattr(routes.sync_engine, "get_approved_tag_name", lambda: "Approved")
     monkeypatch.setattr(routes.sync_engine, "get_synced_tag_name", lambda: "Synced")
     monkeypatch.setattr(routes.sync_engine, "build_already_synced_map", lambda: {})
+    monkeypatch.setattr(routes.sync_engine, "get_dismissed_entry_ids", lambda: set())
     monkeypatch.setattr(TogglClient, "fetch_time_entries_all_users", lambda self, s, e: entries)
     monkeypatch.setattr(TogglClient, "fetch_tags", lambda self, force_refresh=False: [])
     monkeypatch.setattr(TogglClient, "fetch_users", lambda self, force_refresh=False: [

@@ -43,6 +43,7 @@ def _base_patches(monkeypatch, entries, bill_rates=None, hold_reasons=None):
                          lambda: {"startDate": "2026-10-01", "endDate": "2026-10-31"})
     monkeypatch.setattr(routes.sync_engine, "get_approved_tag_name", lambda: "Approved")
     monkeypatch.setattr(routes.sync_engine, "build_already_synced_map", lambda: {})
+    monkeypatch.setattr(routes.sync_engine, "get_dismissed_entry_ids", lambda: set())
     monkeypatch.setattr(TogglClient, "fetch_time_entries_all_users", lambda self, s, e: entries)
     monkeypatch.setattr(TogglClient, "fetch_tags", lambda self, force_refresh=False: [])
     monkeypatch.setattr(back_office_client, "get_bill_rates",

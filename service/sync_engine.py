@@ -76,6 +76,60 @@ def build_already_synced_map():
     return m
 
 
+def get_dismissed_entry_ids():
+    """toggl_entry_id set currently dismissed from Needs Attention -- excluded
+    from the card/dashboard count (routes.py), future sync runs (below), and
+    preflight counts (routes._post_preflight_check) until undismissed. Never
+    touches sync_log; purely a parallel registry."""
+    conn = get_db()
+    rows = conn.execute("SELECT toggl_entry_id FROM needs_attention_dismissal").fetchall()
+    conn.close()
+    return {str(r["toggl_entry_id"]) for r in rows}
+
+
+def dismiss_entries(entries, dismissed_by):
+    """entries: [{entry_id, reason}, ...]. Upsert -- re-dismissing an
+    already-dismissed entry just refreshes who/when. Reversible via
+    undismiss_entries; never writes to sync_log."""
+    entries = [e for e in (entries or []) if e.get("entry_id")]
+    if not entries:
+        return []
+    now = datetime.now(timezone.utc).isoformat()
+    conn = get_db()
+    conn.executemany(
+        """INSERT INTO needs_attention_dismissal (toggl_entry_id, reason, dismissed_by, dismissed_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(toggl_entry_id) DO UPDATE SET
+             reason=excluded.reason, dismissed_by=excluded.dismissed_by, dismissed_at=excluded.dismissed_at""",
+        [(str(e["entry_id"]), e.get("reason") or "", dismissed_by, now) for e in entries],
+    )
+    conn.commit()
+    conn.close()
+    return [str(e["entry_id"]) for e in entries]
+
+
+def undismiss_entries(entry_ids):
+    """Deletes the dismissal row(s) -- the entry reappears on the Needs
+    Attention card (if still Failed/Held) and is picked up by the next sync
+    run again. sync_log is never touched."""
+    entry_ids = [str(e) for e in (entry_ids or []) if str(e).strip()]
+    if not entry_ids:
+        return []
+    conn = get_db()
+    placeholders = ",".join("?" * len(entry_ids))
+    conn.execute(f"DELETE FROM needs_attention_dismissal WHERE toggl_entry_id IN ({placeholders})", entry_ids)
+    conn.commit()
+    conn.close()
+    return entry_ids
+
+
+def list_dismissed_entries():
+    conn = get_db()
+    rows = conn.execute("SELECT * FROM needs_attention_dismissal ORDER BY dismissed_at DESC").fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
 def parse_force_entry_ids(raw):
     """D4: per-entry override, no global bypass."""
     if not raw:
@@ -459,15 +513,25 @@ def sync_approved_entries(force_entry_ids=None, on_progress=None, on_start=None)
 
     already_synced_map = build_already_synced_map()
     force_ids = parse_force_entry_ids(force_entry_ids)
+    dismissed_ids = get_dismissed_entry_ids()
 
     def _entry_id(e):
         return str(e.get("id") or e.get("time_entry_id"))
 
-    entries_to_sync = [
+    # Dismissed entries (Needs Attention "dismiss") are excluded from the walk
+    # entirely, as if not approved -- never attempted, never re-logged, until
+    # undismissed. A force_entry_ids override (D4, explicit per-entry) still
+    # reaches a dismissed entry, the same way it already overrides the
+    # already-synced guard below.
+    active_entries = [
         e for e in approved_entries
+        if _entry_id(e) not in dismissed_ids or _entry_id(e) in force_ids
+    ]
+    entries_to_sync = [
+        e for e in active_entries
         if _entry_id(e) not in already_synced_map or _entry_id(e) in force_ids
     ]
-    already_synced_count = len(approved_entries) - len(entries_to_sync)
+    already_synced_count = len(active_entries) - len(entries_to_sync)
 
     if on_start:
         try:

@@ -514,6 +514,89 @@ plain-English fix + a deep link, instead of a raw error string or reason code.
   remedy ("HTS: no bill rate for Electrics. Set the rate in Back Office.").
   Back Office code untouched.
 
+## NEEDS-ATTENTION DISMISSAL (2026-12-24, DEPLOYED)
+
+Reversible per-entry/per-group dismiss for the Needs Attention card, so a
+known-unfixable or low-priority entry stops cluttering the list and
+retrying every sync without anyone having to leave it unresolved forever
+or purge it from history.
+
+- `service/db.py` -- new table `needs_attention_dismissal` (toggl_entry_id
+  PRIMARY KEY, reason, dismissed_by, dismissed_at). A parallel registry, not
+  a sync_log edit -- `CREATE TABLE IF NOT EXISTS`, no ALTER/migration needed.
+  DB backed up first per the schema-change rule
+  (`data/timesync.pre-dismissal-feature.20261224-160434.db`, integrity ok,
+  6863 sync_log rows, row count unchanged post-deploy).
+- `sync_engine.get_dismissed_entry_ids` / `dismiss_entries` / `undismiss_entries`
+  / `list_dismissed_entries` -- the single source of the dismissal registry.
+  `dismiss_entries` upserts (re-dismissing just refreshes who/when);
+  `undismiss_entries` deletes the row -- reversible, never touches sync_log,
+  Toggl, or QBO.
+- `sync_engine.sync_approved_entries` -- a dismissed entry is excluded from
+  the walk entirely (as if not approved): never attempted, never re-logged,
+  until undismissed. `force_entry_ids` (D4, explicit per-entry override)
+  still reaches a dismissed entry, the same way it already overrides the
+  already-synced guard.
+- `routes._post_preflight_check` / `_preview_approved` -- both also exclude
+  dismissed entries from their counts/rows, so the preflight warning and the
+  Sync Entries preview match what the real run will actually do (an
+  undismissed-but-dismissed-looking entry showing as "will sync" would
+  reproduce the exact preview/run mismatch bug class this file has fixed
+  before -- see PREFLIGHT held_count COMPUTED LIVE above).
+- `_LATEST_NEEDS_ATTENTION_SQL` (shared by `_get_needs_attention`'s row list
+  and `_get_dashboard`'s count) gained
+  `AND s.toggl_entry_id NOT IN (SELECT toggl_entry_id FROM needs_attention_dismissal)`
+  -- one shared exclusion, not two call sites to keep in sync.
+  `getSyncLog`'s historical rows are untouched by dismissal -- it's a raw log.
+- New actions: `dismissNeedsAttention` / `undismissNeedsAttention`
+  (POST, take `entryIds`: a single id for a per-entry dismiss, every row's id
+  in a group for a per-group dismiss) and `getDismissedEntries` (READ, lists
+  everything currently dismissed with its remedy reason + who/when, for the
+  undismiss UI). `dismissNeedsAttention` records the caller's Cloudflare
+  Access email via `auth.require_access` (now called a second time per
+  dismiss call, off the `_request` object threaded into `params` by
+  `api_get`/`api_post` -- the app-level `Depends(require_access)` gate
+  already verified the same JWT once; this is a second, cheap verification
+  only on the two actions that need the identity, not a new auth path) and
+  the entry's reason classified server-side from its own latest row
+  (`remedy.classify_reason`), never trusted from the client.
+- `web/js/app.js` + `web/css/styles.css` -- each Needs Attention row gets a
+  "Dismiss" button, each group header gets a "Dismiss all (N)" button. A new
+  collapsed-by-default `<details>` panel ("N dismissed entries") sits below
+  the card, hidden entirely when nothing is dismissed, with a "Restore"
+  button per row -- a dismissal is never permanent-looking.
+- Tests: `tests/test_needs_attention_dismissal.py` (18 -- dismiss/undismiss/
+  list actions, who+when recorded, group dismiss, sync_log never touched,
+  the real sync walk skipping a dismissed entry, the D4 force override still
+  reaching one, undismiss re-enabling sync). Three existing test files
+  (`test_preflight_check_action.py`, `test_preflight_mapping_hold.py`,
+  `test_preview_approved_archived_project.py`) had their Toggl/Back-Office
+  mock helpers extended to also stub `get_dismissed_entry_ids` -- without it
+  they were silently hitting the real (nonexistent in a test env) `/data`
+  path; `_post_preflight_check`'s own fail-open swallowed the resulting
+  `OperationalError` into a same-shape zeros response, which is why most of
+  those tests kept passing anyway and only the ones asserting a non-zero
+  count caught it. Full suite 107/107 green.
+- Deployed 2026-12-24 (DB backed up first, see above; container rebuilt,
+  healthy; `needs_attention_dismissal` table confirmed present via
+  `sqlite3 data/timesync.db`, row count unchanged; the new dismiss/undismiss/
+  classify functions confirmed in the running image's source). Verified live
+  through the real Cloudflare Access + TimeSync service-token path, NO
+  dismissal performed against real data (held back deliberately -- see the
+  Needs Attention audit entry in the spec doc changelog for the
+  pre-2026-06-01 list awaiting Philip's go-ahead): `getNeedsAttention` (25),
+  `getDismissedEntries` (0), `getDashboard.needs_attention_count` (25) all
+  consistent; `dismissNeedsAttention` with no `entryIds` returned the
+  expected `{"error":"Missing entryIds"}`; `undismissNeedsAttention` against
+  a nonexistent id executed the real DELETE through the live write path
+  (`undismissed: 1`) and left `needs_attention_dismissal` at 0 rows,
+  confirming the action is wired without touching any real entry. A GET to
+  `dismissNeedsAttention` correctly 405'd. `web/js/app.js`/`styles.css`
+  fetched from the running container's own origin
+  (`http://localhost:5175`, bypassing Cloudflare Access) are byte-identical
+  to the pushed repo files and contain `dismissEntry`/`dismissGroup`/
+  `undismissEntry`/`_renderDismissedEntries`.
+
 ## MODEL ROUTING
 - L1 for config changes, CSS tweaks
 - L2 for mapping logic, sync workflow, API client changes

@@ -50,6 +50,7 @@ def _patch_common(monkeypatch, approved_entries, already_synced=None,
                          lambda: {"startDate": "2026-08-01", "endDate": "2026-08-31"})
     monkeypatch.setattr(routes.sync_engine, "get_approved_tag_name", lambda: "Approved")
     monkeypatch.setattr(routes.sync_engine, "build_already_synced_map", lambda: already_synced or {})
+    monkeypatch.setattr(routes.sync_engine, "get_dismissed_entry_ids", lambda: set())
     monkeypatch.setattr(TogglClient, "fetch_time_entries_all_users", lambda self, s, e: approved_entries)
     monkeypatch.setattr(TogglClient, "fetch_tags", lambda self, force_refresh=False: [])
     captured = {}
@@ -156,12 +157,22 @@ def test_excludes_already_synced_entries(monkeypatch):
     assert result["total_flagged"] == 0  # 202 is fully mapped
 
 
+def test_excludes_dismissed_entries(monkeypatch):
+    entries = [_mapped(401), _mapped(402)]
+    _patch_common(monkeypatch, entries, already_synced={})
+    monkeypatch.setattr(routes.sync_engine, "get_dismissed_entry_ids", lambda: {"401"})
+
+    result = routes._post_preflight_check({})
+    assert result["entry_count"] == 1  # 401 dismissed -> excluded, like already-synced
+
+
 def test_no_approved_entries_returns_clean_result(monkeypatch):
     """Empty entry set -> early return, no Toggl/Back Office spend at all."""
     monkeypatch.setattr(routes.sync_engine, "get_import_date_range",
                          lambda: {"startDate": "2026-08-01", "endDate": "2026-08-31"})
     monkeypatch.setattr(routes.sync_engine, "get_approved_tag_name", lambda: "Approved")
     monkeypatch.setattr(routes.sync_engine, "build_already_synced_map", lambda: {})
+    monkeypatch.setattr(routes.sync_engine, "get_dismissed_entry_ids", lambda: set())
     monkeypatch.setattr(TogglClient, "fetch_time_entries_all_users", lambda self, s, e: [])
     monkeypatch.setattr(TogglClient, "fetch_tags", lambda self, force_refresh=False: [])
 
@@ -175,6 +186,7 @@ def test_toggl_failure_fails_open(monkeypatch):
     monkeypatch.setattr(routes.sync_engine, "get_import_date_range",
                          lambda: {"startDate": "2026-08-01", "endDate": "2026-08-31"})
     monkeypatch.setattr(routes.sync_engine, "get_approved_tag_name", lambda: "Approved")
+    monkeypatch.setattr(routes.sync_engine, "get_dismissed_entry_ids", lambda: set())
     monkeypatch.setattr(TogglClient, "fetch_time_entries_all_users", _raise)
 
     assert routes._post_preflight_check({}) == ZEROS

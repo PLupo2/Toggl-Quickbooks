@@ -28,6 +28,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+import auth
 import back_office_client
 import core_client
 import qbo_client
@@ -49,6 +50,7 @@ _LATEST_NEEDS_ATTENTION_SQL = """
     JOIN (SELECT toggl_entry_id, MAX(id) mid FROM sync_log GROUP BY toggl_entry_id) t
       ON s.id = t.mid
     WHERE s.status IN ('Failed', 'Held')
+      AND s.toggl_entry_id NOT IN (SELECT toggl_entry_id FROM needs_attention_dismissal)
 """
 
 
@@ -121,6 +123,92 @@ def _get_needs_attention(params):
             "instruction": rem["instruction"],
             "link": rem["link"],
             "link_label": rem["link_label"],
+        })
+    return {"count": len(entries), "entries": entries}
+
+
+def _parse_id_list(raw):
+    if not raw:
+        return []
+    items = raw if isinstance(raw, list) else str(raw).split(",")
+    return [str(x).strip() for x in items if str(x).strip()]
+
+
+def _latest_rows_by_entry_ids(entry_ids):
+    """Latest sync_log row per toggl_entry_id for a known set of ids
+    (dismiss / getDismissedEntries), regardless of status -- unlike
+    _LATEST_NEEDS_ATTENTION_SQL this doesn't filter to Failed/Held or
+    exclude dismissed rows, since a dismissed entry's own display fields are
+    exactly what these two callers need. {} if entry_ids is empty."""
+    if not entry_ids:
+        return {}
+    conn = get_db()
+    placeholders = ",".join("?" * len(entry_ids))
+    rows = conn.execute(
+        f"""SELECT s.* FROM sync_log s
+            JOIN (SELECT toggl_entry_id, MAX(id) mid FROM sync_log
+                  WHERE toggl_entry_id IN ({placeholders}) GROUP BY toggl_entry_id) t
+              ON s.id = t.mid""",
+        entry_ids,
+    ).fetchall()
+    conn.close()
+    return {r["toggl_entry_id"]: dict(r) for r in rows}
+
+
+def _post_dismiss_needs_attention(params):
+    """Dismiss one or more Needs Attention entries (per-entry or per-group --
+    the frontend just sends every row's id in the group). Records who (the
+    Cloudflare Access caller email) and when; never touches sync_log, Toggl,
+    or QBO. Reversible via undismissNeedsAttention. The reason is captured
+    server-side from the entry's own latest row (not trusted from the
+    client) so it reflects what was actually shown on the card."""
+    entry_ids = _parse_id_list(params.get("entryIds"))
+    if not entry_ids:
+        return {"error": "Missing entryIds", "dismissed": 0}
+    dismissed_by = auth.require_access(params.get("_request"))
+    latest = _latest_rows_by_entry_ids(entry_ids)
+    entries = [
+        {
+            "entry_id": eid,
+            "reason": remedy.classify_reason(
+                (latest.get(eid) or {}).get("status"), (latest.get(eid) or {}).get("error")
+            ),
+        }
+        for eid in entry_ids
+    ]
+    dismissed = sync_engine.dismiss_entries(entries, dismissed_by)
+    return {"dismissed": len(dismissed), "entryIds": dismissed}
+
+
+def _post_undismiss_needs_attention(params):
+    """Reverses a dismissal -- the entry reappears on the Needs Attention
+    card (if still Failed/Held) and is picked up by the next sync run again."""
+    entry_ids = _parse_id_list(params.get("entryIds"))
+    if not entry_ids:
+        return {"error": "Missing entryIds", "undismissed": 0}
+    undone = sync_engine.undismiss_entries(entry_ids)
+    return {"undismissed": len(undone), "entryIds": undone}
+
+
+def _get_dismissed_entries(params):
+    """Everything currently dismissed, for the Needs Attention card's
+    "Dismissed" panel -- the only way to find an entry to undismiss."""
+    dismissed = sync_engine.list_dismissed_entries()
+    if not dismissed:
+        return {"count": 0, "entries": []}
+    latest = _latest_rows_by_entry_ids([d["toggl_entry_id"] for d in dismissed])
+    entries = []
+    for d in dismissed:
+        r = latest.get(d["toggl_entry_id"]) or {}
+        entries.append({
+            "entry_id": d["toggl_entry_id"],
+            "project": r.get("toggl_project", ""),
+            "person": r.get("toggl_user", ""),
+            "date": r.get("date", ""),
+            "hours": _duration_to_hours(r.get("duration")),
+            "reason": d["reason"],
+            "dismissed_by": d["dismissed_by"],
+            "dismissed_at": d["dismissed_at"],
         })
     return {"count": len(entries), "entries": entries}
 
@@ -425,7 +513,14 @@ def _post_preflight_check(params):
             if any(t.lower() == approved_tag.lower() for t in resolve_entry_tags(e, tag_map))
         ]
         already_synced_map = sync_engine.build_already_synced_map()
-        to_sync = [e for e in approved_entries if str(e.get("id")) not in already_synced_map]
+        # Dismissed entries are excluded here too -- the real run
+        # (sync_engine.sync_approved_entries) skips them entirely, so the
+        # preflight's counts must match what the run will actually do.
+        dismissed_ids = sync_engine.get_dismissed_entry_ids()
+        to_sync = [
+            e for e in approved_entries
+            if str(e.get("id")) not in already_synced_map and str(e.get("id")) not in dismissed_ids
+        ]
 
         if not to_sync:
             return zeros  # nothing pending -> no Toggl/Back Office spend at all
@@ -524,8 +619,13 @@ def _preview_approved(params):
     ]
 
     already_synced_map = sync_engine.build_already_synced_map()
-    to_sync = [e for e in approved_entries if str(e.get("id")) not in already_synced_map]
-    already_synced_count = len(approved_entries) - len(to_sync)
+    # Dismissed entries never show here as "will sync" -- the real run skips
+    # them entirely (sync_engine.sync_approved_entries), so the preview must
+    # match or it would show a push that never happens.
+    dismissed_ids = sync_engine.get_dismissed_entry_ids()
+    active_entries = [e for e in approved_entries if str(e.get("id")) not in dismissed_ids]
+    to_sync = [e for e in active_entries if str(e.get("id")) not in already_synced_map]
+    already_synced_count = len(active_entries) - len(to_sync)
 
     users = toggl.fetch_users()
     user_map = {u["id"]: u.get("fullname") or u.get("name") or u.get("email") for u in users}
@@ -595,12 +695,15 @@ READ_ACTIONS = {
     "getProjectPendingEntries": _get_project_pending_entries,
     "previewApproved": _preview_approved,  # reachable via GET, matching the frontend's actual usage
     "getNeedsAttention": _get_needs_attention,
+    "getDismissedEntries": _get_dismissed_entries,
 }
 POST_ONLY_ACTIONS = {
     "syncApproved": _post_sync_approved,
     "recomputeDisagreement": _post_recompute_disagreement,
     "setConfig": _post_set_config,
     "preflightCheck": _post_preflight_check,
+    "dismissNeedsAttention": _post_dismiss_needs_attention,
+    "undismissNeedsAttention": _post_undismiss_needs_attention,
 }
 ALL_ACTIONS = {**READ_ACTIONS, **POST_ONLY_ACTIONS}
 
@@ -619,6 +722,7 @@ def _dispatch(action, params, is_post):
 @router.get("/api")
 def api_get(request: Request):
     params = dict(request.query_params)
+    params["_request"] = request  # only read by actions needing the caller's identity (dismiss)
     action = params.get("action")
     if not action:
         return _error("Missing action parameter", 400)
@@ -632,6 +736,7 @@ async def api_post(request: Request):
     except Exception:
         body = {}
     params = {**dict(request.query_params), **body}
+    params["_request"] = request  # only read by actions needing the caller's identity (dismiss)
     action = params.get("action")
     if not action:
         return _error("Missing action parameter", 400)
