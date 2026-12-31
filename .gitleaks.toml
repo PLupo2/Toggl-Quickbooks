@@ -1,6 +1,10 @@
 # PLT house gitleaks config — tracked in every repo (git protocol 2026-07-31)
 [extend]
 useDefault = true
+# Asana gids and Discord ids are identifiers, not credentials. These two
+# default rules flagged them and stopped commits for nothing (2026-12-31).
+# The Asana and Discord SECRET rules stay on.
+disabledRules = ["asana-client-id", "discord-client-id"]
 
 [[rules]]
 id = "plt-mm-key"
@@ -15,4 +19,6 @@ regex = '''cs_[0-9a-f]{32}'''
 [[rules]]
 id = "plt-gateway-token"
 description = "PLT Google Suite Gateway token (64-hex in token context)"
-regex = '''(?i)(token|key|secret)["'\s:=]+[0-9a-f]{64}'''
+# The capture group is the 64-hex value, so gitleaks treats the value (not the
+# keyword before it) as the secret when it redacts. Matches are unchanged.
+regex = '''(?i)(?:token|key|secret)["'\s:=]+([0-9a-f]{64})'''
